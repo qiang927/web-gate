@@ -166,6 +166,45 @@ export function buildMihomoConfig(proxies, { port, controllerPort, secret }) {
   };
 }
 
+// A Node process can die while its mihomo child keeps running, for example
+// when Android kills the app. The orphan still holds the controller port but
+// uses the previous secret, so the next start gets a 401 forever. Kill only
+// processes that are clearly mihomo and use this pool's own config file.
+export function killStaleMihomo(configFile) {
+  if (process.platform !== "linux" && process.platform !== "android") return 0;
+  if (!configFile) return 0;
+  const marker = path.resolve(String(configFile));
+  let entries;
+  try {
+    entries = fs.readdirSync("/proc");
+  } catch {
+    return 0;
+  }
+  let killed = 0;
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (!pid || pid === process.pid) continue;
+    let cmdline;
+    try {
+      cmdline = fs
+        .readFileSync(`/proc/${entry}/cmdline`, "utf8")
+        .replace(/\0/g, " ")
+        .trim();
+    } catch {
+      continue;
+    }
+    if (!cmdline.includes(marker) || !/mihomo/i.test(cmdline)) continue;
+    try {
+      process.kill(pid, "SIGKILL");
+      killed += 1;
+    } catch {
+      /* already gone or not ours */
+    }
+  }
+  return killed;
+}
+
 function hostOf(url) {
   try {
     return new URL(url).host;
@@ -259,6 +298,7 @@ export class ProxyPool {
   async waitReady(timeoutMs = 60_000) {
     const deadline = Date.now() + timeoutMs;
     let lastError = null;
+    let unauthorized = 0;
     while (Date.now() < deadline) {
       try {
         await this.request("GET", "/version");
@@ -266,6 +306,10 @@ export class ProxyPool {
       } catch (error) {
         lastError = error;
         if (!this.child) throw new Error(this.error || "mihomo exited during startup");
+        unauthorized = /401/.test(error.message || "") ? unauthorized + 1 : 0;
+        if (unauthorized >= 3) {
+          throw new Error("mihomo 控制器返回 401：端口可能被旧 mihomo 进程占用");
+        }
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
     }
@@ -501,6 +545,11 @@ export class ProxyPool {
       } catch {
         /* ignore */
       }
+    }
+    const stale = killStaleMihomo(path.join(config.dataDir, "proxy", "config.yaml"));
+    if (stale) {
+      logInfo(`proxy pool: cleaned ${stale} stale mihomo process(es)`);
+      await new Promise((resolve) => setTimeout(resolve, 250));
     }
     if (this.fastestTimer) {
       clearTimeout(this.fastestTimer);
