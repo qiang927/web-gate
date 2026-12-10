@@ -5,6 +5,7 @@ import { HttpsProxyAgent } from "https-proxy-agent";
 import { config } from "./config.js";
 import { getOutboundProxy } from "./proxyroute.js";
 import { mintBearer } from "./gpsoauth.js";
+import { logWarn } from "./logger.js";
 
 const OAUTH_LOGIN_SERVICE = "https://www.google.com/accounts/OAuthLogin";
 const DEFAULT_WEB_APP = "com.google.android.apps.chromecast.app";
@@ -259,6 +260,105 @@ export function thinkingFromBody(body = {}) {
   return null;
 }
 
+const PAGE_AT_RE = /"SNlM0e":\s*"([^"]+)"/;
+const PAGE_BL_RE = /"cfb2h":\s*"([^"]+)"/;
+const PAGE_FSID_RE = /"FdrFJe":\s*"([^"]+)"/;
+const PAGE_BL_LABEL_RE = /boq_[A-Za-z0-9._-]{6,}/g;
+
+/**
+ * Reads the tokens the Gemini web client needs from the /app page HTML:
+ * `at` (SNlM0e) for CSRF, `bl` (cfb2h) for the build label and `f.sid`
+ * (FdrFJe) for the session id the browser also puts on StreamGenerate.
+ * `labels` keeps every build label on the page so a 405 can be diagnosed
+ * (or pinned via env) without another round trip.
+ */
+export function parsePageTokens(html) {
+  const body = String(html || "");
+  const labels = [];
+  for (const match of body.matchAll(PAGE_BL_LABEL_RE)) {
+    if (!labels.includes(match[0])) labels.push(match[0]);
+  }
+  return {
+    at: body.match(PAGE_AT_RE)?.[1] || "",
+    bl: body.match(PAGE_BL_RE)?.[1] || "",
+    fSid: body.match(PAGE_FSID_RE)?.[1] || "",
+    labels,
+  };
+}
+
+/** Caps an account index the way Google's /u/N paths do (0..9). */
+export function normalizeAuthUser(value) {
+  const number = Number.parseInt(value, 10);
+  if (!Number.isFinite(number) || number <= 0) return 0;
+  return Math.min(number, 9);
+}
+
+/** Base URL for one account inside a shared browser session. */
+export function webBaseUrl(authuser = 0) {
+  const index = normalizeAuthUser(authuser);
+  return index > 0 ? `https://gemini.google.com/u/${index}` : "https://gemini.google.com";
+}
+
+/**
+ * Email Google renders into the signed-in /app page. Accounts in one browser
+ * share a cookie jar, so this is the only reliable way to tell which /u/N slot
+ * the jar's cookies currently point at.
+ */
+export function parseWebAccountEmail(html) {
+  const body = String(html || "");
+  const clean = (value) =>
+    String(value || "")
+      .replace(/\\u0040/gi, "@")
+      .replace(/&#64;/g, "@")
+      .replace(/&amp;/g, "&")
+      .trim()
+      .toLowerCase();
+  const patterns = [
+    /"oPEP7c"\s*:\s*"([^"]+)"/,
+    /aria-label="Google Account:[^"]*\(([^)]+@[^)]+)\)"/,
+    /"displayEmail"\s*:\s*"([^"]+@[^"]+)"/,
+    /"defaultEmail"\s*:\s*"([^"]+@[^"]+)"/,
+    /"email"\s*:\s*"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"/,
+  ];
+  for (const pattern of patterns) {
+    const match = body.match(pattern);
+    const email = match ? clean(match[1]) : "";
+    if (email.includes("@")) return email;
+  }
+  const fallback = body.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+  return fallback ? clean(fallback[0]) : "";
+}
+
+/** StreamGenerate URL, including the session id the real web client sends. */
+export function streamGenerateUrl({
+  bl,
+  fSid = "",
+  hl = "en",
+  reqid = Math.floor(Date.now() / 1000) % 1000000,
+  authuser = 0,
+} = {}) {
+  if (!bl) throw new Error("streamGenerateUrl needs a build label");
+  const params = new URLSearchParams({ bl, hl, _reqid: String(reqid), rt: "c" });
+  if (fSid) params.set("f.sid", String(fSid));
+  return `${webBaseUrl(authuser)}/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?${params}`;
+}
+
+/**
+ * Whether a failure on one account is worth retrying on another. Request-level
+ * rejections (BardErrorInfo, 4xx from Google) stay put; transport failures,
+ * 429s, 5xx and the StreamGenerate 405 move on to the next account.
+ */
+export function shouldFailoverWeb(error) {
+  if (error?.code === "account_mismatch") return true;
+  if (!error?.retryable) return false;
+  if (error.code === "bard_error" && Number(error.status) !== 429) return false;
+  const upstream = Number(error.upstreamStatus || 0);
+  if (upstream && upstream !== 429 && upstream < 500 && error.code !== "stream_generate_405") return false;
+  const status = Number(error.status || 0);
+  if (status && status !== 429 && status < 500) return false;
+  return true;
+}
+
 /**
  * Builds the inner request array for a catalog spec. The real model rides in
  * the x-goog-ext-525001261-jspb header; inner[79] is the model number and
@@ -370,8 +470,9 @@ export async function fetchWebModelCatalog(session, { timeoutMs = 30000 } = {}) 
   const { atToken: at, bl, cookie } = await session.bootstrap();
   const reqid = Math.floor(Date.now() / 1000) % 1000000;
   const url =
-    `https://gemini.google.com/_/BardChatUi/data/batchexecute` +
-    `?rpcids=otAQ7b&hl=en&_reqid=${reqid}&rt=c&source-path=%2Fapp&bl=${encodeURIComponent(bl)}`;
+    `${session.baseUrl}/_/BardChatUi/data/batchexecute` +
+    `?rpcids=otAQ7b&hl=en&_reqid=${reqid}&rt=c&source-path=${encodeURIComponent(session.appPath)}` +
+    `&bl=${encodeURIComponent(bl)}`;
   const freq = JSON.stringify([[["otAQ7b", "[]", null, "generic"]]]);
   const body = new URLSearchParams({ at, "f.req": freq }).toString();
   const res = await request(url, {
@@ -379,7 +480,7 @@ export async function fetchWebModelCatalog(session, { timeoutMs = 30000 } = {}) 
     headers: {
       "content-type": "application/x-www-form-urlencoded;charset=utf-8",
       origin: "https://gemini.google.com",
-      referer: "https://gemini.google.com/app",
+      referer: `${session.baseUrl}/app`,
       "x-same-domain": "1",
       cookie,
       "content-length": Buffer.byteLength(body),
@@ -409,12 +510,13 @@ export async function fetchWebModelCatalog(session, { timeoutMs = 30000 } = {}) 
 }
 
 export class WebError extends Error {
-  constructor(message, { status = 502, code = "web_error", retryable = false } = {}) {
+  constructor(message, { status = 502, code = "web_error", retryable = false, upstreamStatus = null } = {}) {
     super(message);
     this.name = "WebError";
     this.status = status;
     this.code = code;
     this.retryable = retryable;
+    this.upstreamStatus = upstreamStatus;
   }
 }
 
@@ -525,17 +627,19 @@ export function parseCookieJar(raw) {
   return cookies;
 }
 
-export async function probeWebCookie(rawCookie) {
+export async function probeWebCookie(rawCookie, authuser = 0) {
+  const index = normalizeAuthUser(authuser);
   const cookies = parseCookieJar(rawCookie);
   const cookie = cookies.join("; ");
-  if (!cookie) return { ok: false, error: "empty_cookie" };
-  let page = await request("https://gemini.google.com/app", { headers: { cookie } });
+  if (!cookie) return { ok: false, error: "empty_cookie", authuser: index };
+  const start = `${webBaseUrl(index)}/app`;
+  let page = await request(start, { headers: { cookie } });
   const hops = [];
   for (let i = 0; i < 3 && page.status >= 300 && page.status < 400; i += 1) {
     const location = page.headers.location || "";
     hops.push({ status: page.status, location: location.slice(0, 160) });
     if (!location) break;
-    const next = new URL(location, "https://gemini.google.com/app");
+    const next = new URL(location, start);
     if (next.origin !== "https://gemini.google.com") break;
     page = await request(next.toString(), { headers: { cookie } });
   }
@@ -544,17 +648,23 @@ export async function probeWebCookie(rawCookie) {
     status: page.status,
     location: page.headers.location ? page.headers.location.slice(0, 200) : null,
     hops,
+    authuser: index,
+    email: parseWebAccountEmail(page.body),
     hasAt: /"SNlM0e":\s*"([^"]+)"/.test(page.body),
     hasBl: /"cfb2h":\s*"([^"]+)"/.test(page.body),
+    hasFSid: /"FdrFJe":\s*"([^"]+)"/.test(page.body),
     cookieCount: cookies.length,
     names: cookies.map((c) => c.split("=")[0]),
   };
 }
 
-const USAGE_URL = "https://gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery";
+const USAGE_PATH = "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery";
 // Query signature of the public UsagePageSurface bundle (same query the
-// gemini.google.com/usage page runs). Kept as a constant; update if it rotates.
-const USAGE_SIGNATURE = "2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g=";
+// gemini.google.com/usage page runs). It rotates with Google's builds, so
+// WEB_GEMINI_USAGE_SIGNATURE can pin a fresh one without a rebuild.
+const DEFAULT_USAGE_SIGNATURE = "2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g=";
+const USAGE_SIGNATURE =
+  String(process.env.WEB_GEMINI_USAGE_SIGNATURE || "").trim() || DEFAULT_USAGE_SIGNATURE;
 const USAGE_VARIABLES = JSON.stringify({
   g1Request: { entrypoints: ["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER"] },
   workspaceRequest: { recommendationsForSurfaceRequests: [] },
@@ -567,28 +677,98 @@ export function tierLabel(raw) {
   return TIER_LABELS[raw] || raw;
 }
 
-export function parseUsageBody(raw) {
-  const text = String(raw || "").trim().replace(/^\)\]\}'\s*/, "");
-  if (!text) return null;
-  let payload;
+export const USAGE_XSSI_RE = /^\uFEFF?\)\]\}'?[ \t\r\n]*/;
+
+/** JSON inside a Google batch reply: XSSI prefix stripped, string payloads unwrapped. */
+function usageJson(raw) {
+  const text = String(raw || "").replace(USAGE_XSSI_RE, "").trim();
+  if (!text || text.startsWith("<")) return null;
+  let value;
   try {
-    payload = JSON.parse(text);
+    value = JSON.parse(text);
   } catch {
     return null;
   }
+  // A batch item is occasionally double encoded as a JSON string.
+  for (let i = 0; i < 2 && typeof value === "string"; i += 1) {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  return value;
+}
+
+/**
+ * Finds getUsageInfo anywhere in the reply. Today it lives at
+ * `data.viewer.rpcs.getUsageInfo`, but that path has already moved once, so the
+ * lookup walks the document instead of depending on one fixed shape.
+ */
+function findUsageInfo(node, depth = 0) {
+  if (!node || typeof node !== "object" || depth > 8) return null;
+  if (node.getUsageInfo && typeof node.getUsageInfo === "object") return node.getUsageInfo;
+  for (const value of Object.values(node)) {
+    const hit = findUsageInfo(value, depth + 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * A redacted description of a reply that did not parse: enough to tell a
+ * rotated signature from a dead session or a moved schema, without logging
+ * cookies or whole bodies.
+ */
+export function usageBodyShape(raw) {
+  const text = String(raw || "");
+  const payload = usageJson(text);
   const list = Array.isArray(payload) ? payload : [payload];
-  const viewer = list.map((item) => item?.data?.viewer).find((item) => item && typeof item === "object");
-  const info = viewer?.rpcs?.getUsageInfo;
+  const first = list.find((item) => item && typeof item === "object") || null;
+  const keys = (node) =>
+    node && typeof node === "object" && !Array.isArray(node) ? Object.keys(node).slice(0, 10) : [];
+  return {
+    bytes: Buffer.byteLength(text),
+    json: payload !== null,
+    html: text.trimStart().startsWith("<"),
+    xssi: USAGE_XSSI_RE.test(text),
+    top: keys(payload),
+    item: keys(first),
+    data: keys(first?.data),
+    viewer: keys(first?.data?.viewer),
+    rpcs: keys(first?.data?.viewer?.rpcs),
+    error: String(first?.errors?.[0]?.message || payload?.errors?.[0]?.message || "").slice(0, 160),
+    hasInfo: Boolean(findUsageInfo(payload)),
+    head: text
+      .replace(USAGE_XSSI_RE, "")
+      .trim()
+      .slice(0, 160)
+      .replace(/[A-Za-z0-9+/=_-]{40,}/g, "<blob>"),
+  };
+}
+
+export function parseUsageBody(raw) {
+  const payload = usageJson(raw);
+  if (!payload) return null;
+  const info = findUsageInfo(payload);
   if (!info || !Array.isArray(info.pools)) return null;
-  const readWindow = (poolType, windowMinutes) => {
-    const pool = info.pools.find((item) => item && item.poolType === poolType);
+  const shares = info.pools
+    .map((pool) => Number(pool?.percentageUsed))
+    .filter((value) => Number.isFinite(value) && value >= 0);
+  // Google reports a 0..1 fraction. If every pool is above 1 the reply switched
+  // to 0..100 percentages; a mixed set is still read as fractions.
+  const percentScale = shares.length > 0 && Math.min(...shares) > 1;
+  const readWindow = (poolType, windowMinutes, pattern) => {
+    const pool =
+      info.pools.find((item) => item && item.poolType === poolType) ||
+      info.pools.find((item) => pattern.test(String(item?.poolType || "")));
     if (!pool || pool.percentageUsed === null || pool.percentageUsed === undefined) return null;
     const used = Number(pool.percentageUsed);
     if (!Number.isFinite(used) || used < 0) return null;
-    const usedPercent = Math.max(0, Math.min(100, used * 100));
-    const resetsAt = /^\d{4}-\d{2}-\d{2}T/.test(String(pool?.gxu?.windowRefreshesAt || ""))
-      ? pool.gxu.windowRefreshesAt
-      : null;
+    const fraction = percentScale ? used / 100 : used;
+    const usedPercent = Math.max(0, Math.min(100, fraction * 100));
+    const resetsRaw = String(pool?.gxu?.windowRefreshesAt || pool?.windowRefreshesAt || "");
+    const resetsAt = /^\d{4}-\d{2}-\d{2}T/.test(resetsRaw) ? resetsRaw : null;
     return {
       usedPercent: Math.round(usedPercent * 10) / 10,
       remainingPercent: Math.round((100 - usedPercent) * 10) / 10,
@@ -599,8 +779,8 @@ export function parseUsageBody(raw) {
   const tierRaw = typeof info.subscriptionTier === "string" ? info.subscriptionTier : "";
   return {
     tier: { raw: tierRaw, label: tierLabel(tierRaw) },
-    fiveHour: readWindow("GXU_FIVE_HOURLY", 300),
-    weekly: readWindow("GXU_WEEKLY", 10080),
+    fiveHour: readWindow("GXU_FIVE_HOURLY", 300, /FIVE|HOUR|5H/i),
+    weekly: readWindow("GXU_WEEKLY", 10080, /WEEK|7[_-]?D/i),
     fetchedAt: new Date().toISOString(),
   };
 }
@@ -609,10 +789,10 @@ export async function fetchWebUsage(session) {
   await session.ensureCookies();
   const cookie = session.cookies.join("; ");
   const url =
-    `${USAGE_URL}?query_signature=${encodeURIComponent(USAGE_SIGNATURE)}` +
+    `${session.baseUrl}${USAGE_PATH}?query_signature=${encodeURIComponent(USAGE_SIGNATURE)}` +
     `&variables=${encodeURIComponent(USAGE_VARIABLES)}`;
   const res = await request(url, {
-    headers: { cookie, accept: "application/json", referer: "https://gemini.google.com/usage" },
+    headers: { cookie, accept: "application/json", referer: `${session.baseUrl}/usage` },
     timeoutMs: 30000,
   });
   if (res.status === 401 || res.status === 403) {
@@ -625,7 +805,15 @@ export async function fetchWebUsage(session) {
     throw new WebError(`usage request failed (${res.status})`, { status: 502, code: "usage_failed", retryable: true });
   }
   const usage = parseUsageBody(res.body);
-  if (!usage) throw new WebError("usage response changed", { status: 502, code: "usage_parse_failed" });
+  if (!usage) {
+    const shape = usageBodyShape(res.body);
+    logWarn(`usage: reply did not parse ${JSON.stringify(shape)}`);
+    const detail = shape.error ? `, upstream="${shape.error}"` : shape.html ? ", html" : "";
+    throw new WebError(`usage response changed (${shape.bytes}B, json=${shape.json}${detail})`, {
+      status: 502,
+      code: "usage_parse_failed",
+    });
+  }
   // Account fingerprint from the identity cookies: helps spot two credentials that share one session.
   const jar = new Map();
   for (const item of session.cookies) {
@@ -640,16 +828,25 @@ export async function fetchWebUsage(session) {
 }
 
 export class GoogleWebSession {
-  constructor({ email, masterToken, androidId, app = DEFAULT_WEB_APP, clientSig = DEFAULT_WEB_SIG, cookie = "" }) {
+  constructor({ email, masterToken, androidId, app = DEFAULT_WEB_APP, clientSig = DEFAULT_WEB_SIG, cookie = "", authuser = 0 }) {
     this.email = email;
     this.masterToken = masterToken;
     this.androidId = androidId;
     this.app = app;
     this.clientSig = clientSig;
+    this.authuser = normalizeAuthUser(authuser);
     this.cookieString = String(cookie || "").trim();
     this.cookies = null;
     this.tokens = null;
     this.cookiesAt = 0;
+  }
+
+  get baseUrl() {
+    return webBaseUrl(this.authuser);
+  }
+
+  get appPath() {
+    return this.authuser > 0 ? `/u/${this.authuser}/app` : "/app";
   }
 
   async #mintCookies() {
@@ -724,13 +921,14 @@ export class GoogleWebSession {
     if (!force && this.tokens && Date.now() - this.tokens.at < 30 * 60 * 1000) return this.tokens;
     await this.ensureCookies();
     const cookie = this.cookies.join("; ");
-    let page = await request("https://gemini.google.com/app", { headers: { cookie } });
+    const start = `${this.baseUrl}/app`;
+    let page = await request(start, { headers: { cookie } });
     // Gemini sometimes answers /app with a same-site locale redirect; follow it
     // instead of treating it as an expired session.
     for (let hop = 0; hop < 3 && page.status >= 300 && page.status < 400; hop += 1) {
       const location = page.headers.location || "";
       if (!location) break;
-      const next = new URL(location, "https://gemini.google.com/app");
+      const next = new URL(location, start);
       if (next.origin !== "https://gemini.google.com") break;
       page = await request(next.toString(), { headers: { cookie } });
     }
@@ -752,10 +950,34 @@ export class GoogleWebSession {
         { code: "page_failed", retryable: true },
       );
     }
-    const at = page.body.match(/"SNlM0e":\s*"([^"]+)"/)?.[1];
-    const bl = page.body.match(/"cfb2h":\s*"([^"]+)"/)?.[1];
-    if (!at || !bl) throw new WebError("gemini page missing at/bl tokens", { code: "page_tokens_missing", retryable: true });
-    this.tokens = { atToken: at, bl, at: Date.now(), cookie };
+    const pageEmail = parseWebAccountEmail(page.body);
+    this.observedEmail = pageEmail;
+    const expectedEmail = String(this.email || "").toLowerCase();
+    if (expectedEmail.includes("@") && pageEmail && pageEmail !== expectedEmail) {
+      throw new WebError(
+        `account mismatch: this credential is ${this.email}, but /u/${this.authuser} currently serves ${pageEmail}. ` +
+          `Cookie jars are shared by every account in one browser; re-sync the account you want to use.`,
+        { status: 409, code: "account_mismatch" },
+      );
+    }
+    const tokens = parsePageTokens(page.body);
+    // WEB_GEMINI_BL / WEB_GEMINI_F_SID pin the two values that change with
+    // Google's rollouts, so a broken account can be unblocked without a patch.
+    const envBl = String(process.env.WEB_GEMINI_BL || "").trim();
+    const envSid = String(process.env.WEB_GEMINI_F_SID || "").trim();
+    const bl = envBl || tokens.bl;
+    const fSid = envSid || tokens.fSid;
+    if (!tokens.at || !bl) throw new WebError("gemini page missing at/bl tokens", { code: "page_tokens_missing", retryable: true });
+    if (envBl && process.env.WEB_DEBUG === "1") console.error(`[googleweb] build label pinned by WEB_GEMINI_BL: ${bl}`);
+    this.tokens = {
+      atToken: tokens.at,
+      bl,
+      fSid,
+      blSource: envBl ? "env" : "page",
+      labels: tokens.labels,
+      at: Date.now(),
+      cookie,
+    };
     return this.tokens;
   }
 
@@ -781,17 +1003,15 @@ export class GoogleWebSession {
     // of failing every request until the cache expires.
     let res;
     for (let attempt = 0; ; attempt += 1) {
-      const { atToken: at, bl, cookie } = await this.bootstrap({ force: attempt > 0 });
-      const url =
-        `https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate` +
-        `?bl=${encodeURIComponent(bl)}&hl=en&_reqid=${Math.floor(Date.now() / 1000) % 1000000}&rt=c`;
+      const { atToken: at, bl, fSid = "", blSource = "page", labels = [], cookie } = await this.bootstrap({ force: attempt > 0 });
+      const url = streamGenerateUrl({ bl, fSid, authuser: this.authuser });
       const payload = body + "&at=" + encodeURIComponent(at);
       res = await openStream(url, {
         headers: {
           ...webModelHeaders(spec, uuid),
           "content-type": "application/x-www-form-urlencoded",
           origin: "https://gemini.google.com",
-          referer: "https://gemini.google.com/app",
+          referer: `${this.baseUrl}/app`,
           "x-same-domain": "1",
           cookie,
           "content-length": Buffer.byteLength(payload),
@@ -806,15 +1026,37 @@ export class GoogleWebSession {
       }
       if (res.statusCode === 405 && attempt === 0) {
         res.resume();
-        console.error(`[googleweb] StreamGenerate 405 with bl=${bl}; refreshing page tokens and retrying once`);
+        console.error(
+          `[googleweb] StreamGenerate 405 (bl=${bl} from ${blSource}, f.sid=${fSid ? "sent" : "missing"}); ` +
+            `refreshing page tokens and retrying once`,
+        );
         continue;
       }
       if (res.statusCode !== 200) {
         let detail = "";
         for await (const chunk of res) detail += chunk;
+        const where =
+          `bl=${bl} (${blSource}), f.sid=${fSid ? "sent" : "missing"}, ` +
+          `page labels: ${labels.slice(0, 3).join(", ") || "none"}`;
+        if (res.statusCode === 405) {
+          // 405 is method/route level, not a token complaint: a refreshed
+          // at/bl pair still gets it, so the session's endpoint is gone.
+          throw new WebError(
+            `StreamGenerate 405 after token refresh (${where}): the endpoint rejects this session, ` +
+              `which is what a migrated Gemini surface looks like (the new web UI streams over processSession ` +
+              `and no longer serves this RPC). Try another account, or pin a label with WEB_GEMINI_BL=<boq_...> ` +
+              `if you know one this account still accepts.`,
+            { code: "stream_generate_405", retryable: true, upstreamStatus: 405 },
+          );
+        }
         throw new WebError(
           `StreamGenerate failed (${res.statusCode}${attempt > 0 ? `, after refresh, bl=${bl}` : ""}): ${detail.slice(0, 200)}`,
-          { code: "upstream_failed", retryable: true },
+          {
+            status: res.statusCode === 429 ? 429 : 502,
+            code: "upstream_failed",
+            retryable: true,
+            upstreamStatus: res.statusCode,
+          },
         );
       }
       break;

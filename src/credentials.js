@@ -10,7 +10,7 @@ import {
   pickTier,
 } from "./google.js";
 import { store } from "./store.js";
-import { GoogleWebSession, fetchWebModelCatalog, parseCookieJar, probeWebCookie, serializeCatalog } from "./googleweb.js";
+import { GoogleWebSession, fetchWebModelCatalog, normalizeAuthUser, parseCookieJar, probeWebCookie, serializeCatalog } from "./googleweb.js";
 import { logWarn } from "./logger.js";
 import { fetchAiStudioAccount, prepareCookies } from "./aistudio.js";
 
@@ -103,14 +103,58 @@ export async function testCredential(id) {
   if (!cred.webCookieEnc) {
     throw new UpstreamError("这条凭证没有 Gemini 网页版 Cookie，请重新导入", { status: 400, code: "no_cookie" });
   }
-  const probe = await probeWebCookie(decryptString(cred.webCookieEnc, config.dataDir));
+  const probe = await probeWebCookie(decryptString(cred.webCookieEnc, config.dataDir), normalizeAuthUser(cred.authuser));
   if (!probe.ok) {
     const message = `Cookie 未被 Gemini 接受（HTTP ${probe.status}${probe.location ? ` -> ${probe.location.slice(0, 120)}` : ""}）`;
     store.markError(id, message);
     throw new UpstreamError(message, { status: 400, code: "cookie_rejected" });
   }
+  const storedEmail = String(cred.email || "").toLowerCase();
+  if (storedEmail.includes("@") && probe.email && probe.email !== storedEmail) {
+    const message =
+      `这条凭证记录的是 ${cred.email}，但 Cookie 现在指向 ${probe.email}。` +
+      `同一浏览器的多个 Google 账号共用一份 Cookie，请重新推送当前账号的 Cookie。`;
+    store.markError(id, message);
+    throw new UpstreamError(message, { status: 409, code: "account_mismatch" });
+  }
   store.markOk(id);
   return { ok: true, credential: store.getCredential(id), probe: { status: probe.status, cookies: probe.cookieCount } };
+}
+
+/**
+ * Stable account fingerprint from Google's long-lived login cookies.
+ * SID/OSID rotate between sessions, so they must not be used for identity.
+ */
+export function webAccountKey(raw) {
+  const values = new Map();
+  for (const pair of parseCookieJar(raw)) {
+    const index = pair.indexOf("=");
+    if (index <= 0) continue;
+    values.set(pair.slice(0, index).trim(), pair.slice(index + 1).trim());
+  }
+  const stable =
+    values.get("SAPISID") ||
+    values.get("APISID") ||
+    [values.get("HSID"), values.get("SSID")].filter(Boolean).join(":");
+  if (!stable) return "";
+  return crypto.createHash("sha256").update(`webgate-account-v1\n${stable}`).digest("hex");
+}
+
+function adoptLegacyWebAccount(accountKey, authuser, email) {
+  if (!accountKey || normalizeAuthUser(authuser) !== 0) return;
+  for (const cred of store.credentials()) {
+    if (cred.type !== "webg-gateway" || cred.accountKey || !cred.webCookieEnc) continue;
+    if (normalizeAuthUser(cred.authuser) !== 0) continue;
+    if (email && cred.email && cred.email.toLowerCase() !== email) continue;
+    try {
+      if (webAccountKey(decryptString(cred.webCookieEnc, config.dataDir)) === accountKey) {
+        store.saveCredential({ ...cred, accountKey, authuser: 0 });
+        return;
+      }
+    } catch {
+      // A legacy credential whose cookie cannot be decrypted is left untouched.
+    }
+  }
 }
 
 /**
@@ -119,41 +163,83 @@ export async function testCredential(id) {
  * This is the only credential source this deployment accepts: Google refuses
  * web sessions minted from a master token.
  */
-export async function importWebCookie({ email = "", cookie, label = "" }) {
+export async function importWebCookie({ email = "", cookie, label = "", authuser = 0 }) {
   const raw = String(cookie || "").trim();
   if (!raw) throw new UpstreamError("缺少 Cookie 内容", { status: 400, code: "empty_cookie" });
+  const index = normalizeAuthUser(authuser);
   const jar = parseCookieJar(raw);
   const names = jar.map((item) => item.split("=")[0]);
   if (!names.some((n) => n === "SID" || n === "__Secure-1PSID")) {
     throw new UpstreamError("Cookie 里缺少 SID / __Secure-1PSID，不是有效的 Google 登录态", { status: 400, code: "cookie_no_sid" });
   }
-  const probe = await probeWebCookie(raw);
+  const probe = await probeWebCookie(raw, index);
   if (!probe.ok) {
     throw new UpstreamError(
       `Cookie 未被 Gemini 接受（HTTP ${probe.status}${probe.location ? ` -> ${probe.location}` : ""}）`,
       { status: 400, code: "cookie_rejected" },
     );
   }
+  const probedEmail = String(probe.email || "").toLowerCase();
+  const requestedEmail = String(email || "").trim().toLowerCase();
+  // One browser profile shares a single Google cookie jar. /u/N picks the
+  // account from that jar; out-of-range indexes silently fall back to the
+  // default account, so a valid page is not proof the index exists.
+  if (index > 0) {
+    if (!probedEmail) {
+      throw new UpstreamError(
+        `Cookie 里读不到 /u/${index} 的登录账号，无法确认它是不是你要推的号。` +
+          `请在浏览器打开 gemini.google.com/u/${index}/app 确认已登录，再重新推送。`,
+        { status: 400, code: "account_unverified" },
+      );
+    }
+    const baseline = await probeWebCookie(raw, 0);
+    if (baseline.ok && (!baseline.email || baseline.email.toLowerCase() === probedEmail)) {
+      throw new UpstreamError(
+        `Cookie 里没有 /u/${index} 这个账号：/u/${index} 回落到了 ${probedEmail}（Google 对超出范围的索引会静默使用默认账号）。` +
+          `请先在浏览器切到该账号，或推送当前账号的索引。`,
+        { status: 400, code: "authuser_not_found" },
+      );
+    }
+  }
+  if (requestedEmail && probedEmail && requestedEmail !== probedEmail) {
+    throw new UpstreamError(
+      `Cookie 当前指向 ${probedEmail}，不是填写的 ${requestedEmail}。` +
+        `同一浏览器的多个 Google 账号共用一份 Cookie，只换邮箱不会换号；请用 /u/N 选择账号后重新推送。`,
+      { status: 409, code: "account_mismatch" },
+    );
+  }
+  const resolvedEmail = requestedEmail || probedEmail;
   // Best-effort: persist the real picker catalog so the model list is available
   // before the first chat request. A transient failure must not block import.
   let catalog = null;
   try {
-    catalog = await fetchWebModelCatalog(new GoogleWebSession({ cookie: raw }));
+    catalog = await fetchWebModelCatalog(new GoogleWebSession({ cookie: raw, authuser: index }));
   } catch (error) {
     logWarn(`web catalog import skipped: ${error.message}`);
   }
+  const accountKey = webAccountKey(raw);
+  adoptLegacyWebAccount(accountKey, index, resolvedEmail);
+  const before = store.credentials().length;
   const credential = store.upsertCredential({
     type: "webg-gateway",
     group: "webg-gateway",
-    email,
+    email: resolvedEmail,
     label,
+    authuser: index,
     webCookie: raw,
+    accountKey,
     status: "active",
     lastError: null,
     webCatalog: catalog ? serializeCatalog(catalog) : null,
     webCatalogAt: catalog ? new Date(catalog.checkedAt).toISOString() : null,
   });
-  return { ok: true, credential, probe: { status: probe.status, cookies: probe.cookieCount } };
+  return {
+    ok: true,
+    credential,
+    probe: { status: probe.status, cookies: probe.cookieCount, email: probedEmail, authuser: index },
+    created: store.credentials().length > before,
+    accountTag: credential.accountTag || "",
+  };
 }
 
 /**
@@ -175,12 +261,15 @@ export async function importAistudio({ email = "", cookie, label = "" }) {
   if (!account.ok) {
     throw new UpstreamError(account.error || "AI Studio Cookie 校验失败", { status: 400, code: "cookie_rejected" });
   }
+  const accountKey = webAccountKey(prepared.header);
+  const before = store.credentials().length;
   const credential = store.upsertCredential({
     type: "aistudio",
     group: "pggo",
     email,
     label,
     cookie: prepared.header,
+    accountKey,
     tier: account.tier,
     tierLabel: account.tierLabel,
     benefit: account.benefit,
@@ -193,5 +282,7 @@ export async function importAistudio({ email = "", cookie, label = "" }) {
     ok: true,
     credential,
     account: { tier: account.tierLabel || "Free", models: account.models },
+    created: store.credentials().length > before,
+    accountTag: credential.accountTag || "",
   };
 }

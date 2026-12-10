@@ -3,7 +3,7 @@ import path from "node:path";
 import express from "express";
 import { config, ensureConfigWarnings } from "./config.js";
 import { importAistudio, importWebCookie, testCredential } from "./credentials.js";
-import { GoogleWebSession, WebError, fetchWebModelCatalog, fetchWebUsage, hydrateCatalog, probeWebCookie, resolveCatalogModel, serializeCatalog, splitWebModelId, thinkingFromBody } from "./googleweb.js";
+import { GoogleWebSession, WebError, fetchWebModelCatalog, fetchWebUsage, hydrateCatalog, probeWebCookie, resolveCatalogModel, serializeCatalog, shouldFailoverWeb, splitWebModelId, thinkingFromBody } from "./googleweb.js";
 import { decryptString } from "./crypto.js";
 import { isStudioModel, listStudioModels, lookupStudioModel, studioRequiredTier } from "./aistudio.js";
 import { completeStudioChat, streamStudioChat } from "./studio.js";
@@ -266,12 +266,13 @@ async function webModelEntries({ force = false } = {}) {
 }
 
 /**
- * Find a credential whose own catalog contains the requested model and
- * thinking level. Accounts with Carbon (Ultra) can serve it; Pro accounts
- * cannot, so a Carbon request falls through to 404 instead of a silent 4
- * Hydrogen answer.
+ * Find every credential whose own catalog contains the requested model and
+ * thinking level, best candidate first. Accounts with Carbon (Ultra) can serve
+ * it; Pro accounts cannot, so a Carbon request falls through to 404 instead of
+ * a silent 4 Hydrogen answer. The full list is returned so a rejected account
+ * (StreamGenerate 405, expired session) can fail over to the next one.
  */
-async function resolveWebRequest(modelId, thinking = null) {
+async function resolveWebCandidates(modelId, thinking = null) {
   const creds = webCredentialList();
   if (!creds.length) {
     throw new WebError("no Gemini web credential; import a web cookie first", { status: 503, code: "no_web_credential" });
@@ -279,7 +280,13 @@ async function resolveWebRequest(modelId, thinking = null) {
   const byLastUsed = (a, b) => String(a.lastUsedAt || "").localeCompare(String(b.lastUsedAt || ""));
   const withQuota = creds.filter((cred) => !usageExhausted(cred.usage)).sort(byLastUsed);
   const exhausted = creds.filter((cred) => usageExhausted(cred.usage)).sort(byLastUsed);
-  const candidates = [...withQuota, ...exhausted];
+  // Accounts that just failed sit out one cooldown, but stay in the list: one
+  // may be the only account that owns the requested model.
+  const now = Date.now();
+  const cooling = (cred) => Number(cred.cooldownUntil || 0) > now;
+  const base = [...withQuota, ...exhausted];
+  const candidates = [...base.filter((cred) => !cooling(cred)), ...base.filter(cooling)];
+  const resolved = [];
   let lastModelError = null;
   let lastCatalogError = null;
   let sawCatalog = false;
@@ -294,7 +301,7 @@ async function resolveWebRequest(modelId, thinking = null) {
     sawCatalog = true;
     try {
       const spec = resolveCatalogModel(catalog, modelId, thinking);
-      return { cred, catalog, session: webSessionFor(cred), spec };
+      resolved.push({ cred, catalog, session: webSessionFor(cred), spec });
     } catch (error) {
       if (error.code === "model_not_available") {
         lastModelError = error;
@@ -303,6 +310,7 @@ async function resolveWebRequest(modelId, thinking = null) {
       throw error;
     }
   }
+  if (resolved.length) return resolved;
   if (!sawCatalog) {
     throw lastCatalogError || new WebError("could not load the Gemini model catalog", { status: 502, code: "catalog_unavailable" });
   }
@@ -408,13 +416,13 @@ async function handleChatCompletions(req, res) {
   if (!String(web.model || "").startsWith("web-")) {
     return rejectChatRequest(req, res, 404, `model ${body.model || "(missing)"} is not available`, "model_not_found");
   }
-  let resolved;
+  let candidates;
   try {
-    resolved = await resolveWebRequest(web.model, web.thinking || thinkingFromBody(body));
+    candidates = await resolveWebCandidates(web.model, web.thinking || thinkingFromBody(body));
   } catch (error) {
     return rejectChatRequest(req, res, error.status || 502, error.message, error.code || "web_error");
   }
-  return handleWebChat(req, res, body, resolved, stream);
+  return handleWebChat(req, res, body, candidates, stream);
 }
 
 
@@ -466,17 +474,19 @@ function scheduleUsageRefresh(cred) {
 }
 
 function webSessionFor(cred) {
-  const cacheKey = `${cred.id}:${cred.updatedAt || ""}`;
+  const cacheKey = `${cred.id}:${cred.authuser || 0}:${cred.updatedAt || ""}`;
   let session = webSessions.get(cacheKey);
   if (!session) {
     if (cred.webCookieEnc || cred.cookieEnc) {
       session = new GoogleWebSession({
         email: cred.email,
+        authuser: cred.authuser,
         cookie: decryptString(cred.webCookieEnc || cred.cookieEnc, config.dataDir),
       });
     } else {
       session = new GoogleWebSession({
         email: cred.email,
+        authuser: cred.authuser,
         masterToken: decryptString(cred.masterTokenEnc, config.dataDir),
         androidId: cred.androidId,
         app: config.webApp,
@@ -507,8 +517,16 @@ function webPrompt(messages) {
   return parts.join("\n\n");
 }
 
-async function handleWebChat(req, res, body, { cred, session, spec }, stream) {
-  const model = body.model || spec.id;
+async function handleWebChat(req, res, body, candidates, stream) {
+  // `candidates` is resolveWebCandidates() output, best account first; anything
+  // after the first one is only used when the active account fails before the
+  // first byte reaches the client.
+  if (!Array.isArray(candidates) || !candidates.length) {
+    throw new WebError("no Gemini web credential; import a web cookie first", { status: 503, code: "no_web_credential" });
+  }
+  let active = candidates[0];
+  const fallback = candidates.slice(1);
+  const model = body.model || active.spec.id;
   const prompt = webPrompt(Array.isArray(body.messages) ? body.messages : []);
   const temporary = Boolean(body.temporary || body.web_temporary);
   const controller = new AbortController();
@@ -550,6 +568,27 @@ async function handleWebChat(req, res, body, { cred, session, spec }, stream) {
     }
   };
 
+  // A retryable transport failure on one account (StreamGenerate 405 after a
+  // token refresh, expired session, 5xx) should not fail a request that another
+  // account can serve. Request-level rejections (BardErrorInfo) do not fail over:
+  // they would just burn a call on every account.
+  const canFailover = (error) => Boolean(fallback.length) && !controller.signal.aborted && shouldFailoverWeb(error);
+  // A 405 survives a token refresh, so park that account for a while instead of
+  // paying a 13 s refresh on every request; it still stays importable/testable.
+  const cooldownFor = (error) => {
+    if (error.code === "stream_generate_405") return 10 * 60_000;
+    const up = Number(error.upstreamStatus || error.status) || 0;
+    return up === 429 ? 60_000 : 0;
+  };
+  const switchCredential = (error) => {
+    store.markError(active.cred.id, error.message, { cooldownMs: cooldownFor(error) });
+    logWarn(
+      `web: account ${active.cred.email || active.cred.id} answered ${error.code || "web_failed"}; ` +
+        `trying another account: ${String(error.message).slice(0, 160)}`,
+    );
+    active = fallback.shift();
+  };
+
   logAi("request", {
     id: requestId,
     model,
@@ -559,11 +598,20 @@ async function handleWebChat(req, res, body, { cred, session, spec }, stream) {
 
   if (!stream) {
     try {
-      const text = await withAbuseRetry(() => session.complete(prompt, { spec, temporary, onStart: markStart }));
+      let text;
+      for (;;) {
+        try {
+          text = await withAbuseRetry(() => active.session.complete(prompt, { spec: active.spec, temporary, onStart: markStart }));
+          break;
+        } catch (error) {
+          if (!canFailover(error)) throw error;
+          switchCredential(error);
+        }
+      }
       chars = text.length;
-      store.markUsed(cred.id);
-      store.markOk(cred.id);
-      scheduleUsageRefresh(cred);
+      store.markUsed(active.cred.id);
+      store.markOk(active.cred.id);
+      scheduleUsageRefresh(active.cred);
       logFinish(200);
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       return res.json(buildOpenaiResponse({ text, model, toolCalls: [] }));
@@ -573,7 +621,7 @@ async function handleWebChat(req, res, body, { cred, session, spec }, stream) {
         return res.end();
       }
       const status = error.status || 502;
-      store.markError(cred.id, error.message, { cooldownMs: status === 429 ? 60_000 : 0 });
+      store.markError(active.cred.id, error.message, { cooldownMs: cooldownFor(error) });
       logFinish(status, error.code || "web_failed", error.message);
       return sendOpenaiError(res, status, error.message, { type: "web_error", code: error.code || "web_failed" });
     }
@@ -584,12 +632,20 @@ async function handleWebChat(req, res, body, { cred, session, spec }, stream) {
   let iterator = null;
   let firstStep = null;
   try {
-    firstStep = await withAbuseRetry(async () => {
-      const candidate = session.chat(prompt, { spec, temporary, onStart: markStart })[Symbol.asyncIterator]();
-      const first = await candidate.next();
-      iterator = candidate;
-      return first;
-    });
+    for (;;) {
+      try {
+        firstStep = await withAbuseRetry(async () => {
+          const candidate = active.session.chat(prompt, { spec: active.spec, temporary, onStart: markStart })[Symbol.asyncIterator]();
+          const first = await candidate.next();
+          iterator = candidate;
+          return first;
+        });
+        break;
+      } catch (error) {
+        if (!canFailover(error)) throw error;
+        switchCredential(error);
+      }
+    }
   } catch (error) {
     if (controller.signal.aborted) {
       logAi("aborted", { id: requestId, model, stream, phase: firstAt === null ? "request" : "response", ms: Date.now() - startedAt, chars });
@@ -618,9 +674,9 @@ async function handleWebChat(req, res, body, { cred, session, spec }, stream) {
       send(buildOpenaiChunk({ id, model, created, delta: { content: delta } }));
       step = await iterator.next();
     }
-    store.markUsed(cred.id);
-    store.markOk(cred.id);
-    scheduleUsageRefresh(cred);
+    store.markUsed(active.cred.id);
+    store.markOk(active.cred.id);
+    scheduleUsageRefresh(active.cred);
     logFinish(200);
     send(buildOpenaiChunk({ id, model, created, delta: {}, finishReason: "stop" }));
     if (body.stream_options?.include_usage) {
@@ -635,7 +691,7 @@ async function handleWebChat(req, res, body, { cred, session, spec }, stream) {
     }
     const status = error.status || 502;
     const code = error.code || "web_failed";
-    store.markError(cred.id, error.message, { cooldownMs: status === 429 ? 60_000 : 0 });
+    store.markError(active.cred.id, error.message, { cooldownMs: cooldownFor(error) });
     logFinish(status, code, error.message);
     if (!res.headersSent) {
       return sendOpenaiError(res, status, error.message, { type: "web_error", code });
@@ -928,9 +984,14 @@ app.post("/admin/api/credentials/import-web-cookie", requireAdmin, async (req, r
       email: String(req.body?.email || "").trim(),
       cookie: req.body?.cookie,
       label: String(req.body?.label || "").trim(),
+      authuser: req.body?.authuser,
     });
-    logInfo(`gemini web cookie imported: ${result.credential?.email || "(no email)"} (${result.probe.cookies} cookies)`);
-    res.json({ ok: true, credential: result.credential, probe: result.probe });
+    logInfo(
+      `gemini web cookie imported: ${result.credential?.email || "(no email)"} ` +
+        `u=${result.probe.authuser || 0} account=${result.accountTag || "unknown"} ` +
+        `${result.created ? "new" : "update"} (${result.probe.cookies} cookies)`,
+    );
+    res.json({ ok: true, credential: result.credential, probe: result.probe, created: result.created, accountTag: result.accountTag });
   } catch (error) {
     logWarn(`gemini web cookie import failed: ${error.message}`);
     res.status(error.status || 400).json({ ok: false, error: error.message, code: error.code || "import_failed" });
@@ -957,7 +1018,7 @@ app.post(["/admin/api/credentials/import-aistudio", "/admin/api/credentials/impo
 
 app.post("/admin/api/web/probe", requireAdmin, async (req, res) => {
   try {
-    const result = await probeWebCookie(req.body?.cookie);
+    const result = await probeWebCookie(req.body?.cookie, req.body?.authuser);
     res.json(result);
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });

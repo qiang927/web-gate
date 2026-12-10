@@ -43,6 +43,12 @@ export function credentialGroup(cred) {
   return "webg-gateway";
 }
 
+function authUserOf(value) {
+  const raw = value && typeof value === "object" ? value.authuser : value;
+  const number = Number.parseInt(raw, 10);
+  return Number.isFinite(number) && number > 0 ? Math.min(number, 9) : 0;
+}
+
 function sanitizeCredential(cred, { reveal = false } = {}) {
   if (!cred) return null;
   const copy = { ...cred };
@@ -52,9 +58,18 @@ function sanitizeCredential(cred, { reveal = false } = {}) {
   delete copy.accessToken;
   delete copy.webCookieEnc;
   copy.group = credentialGroup(cred);
+  copy.authuser = authUserOf(cred);
   copy.hasMasterToken = Boolean(cred.masterTokenEnc);
   copy.hasWebCookie = Boolean(cred.webCookieEnc);
   copy.hasCookie = Boolean(cred.cookieEnc);
+  delete copy.accountKey;
+  if (cred.accountKey) {
+    // Accounts in one browser share the jar's accountKey; the /u/N index is
+    // what separates them, so fold it into the display tag.
+    const tagSource =
+      cred.type === "webg-gateway" ? `${cred.accountKey}:${authUserOf(cred)}` : cred.accountKey;
+    copy.accountTag = crypto.createHash("sha256").update(tagSource).digest("hex").slice(0, 8);
+  }
   if (reveal) {
     if (cred.masterTokenEnc) copy.masterToken = decryptString(cred.masterTokenEnc, config.dataDir);
     if (cred.refreshTokenEnc) copy.refreshToken = decryptString(cred.refreshTokenEnc, config.dataDir);
@@ -361,17 +376,14 @@ class Store {
 
   upsertCredential(input) {
     const sameType = (cred) => !input.type || cred.type === input.type;
-    const cohort = this.credentials().filter(sameType);
     const existing = this.credentials().find(
       (cred) =>
         cred.id === input.id ||
+        (input.accountKey && cred.accountKey === input.accountKey && authUserOf(cred) === authUserOf(input) && sameType(cred)) ||
         (input.email &&
           cred.email &&
           cred.email.toLowerCase() === input.email.toLowerCase() &&
-          sameType(cred)) ||
-        // Cookie-only imports often omit the email; reuse the sole credential
-        // instead of piling up a new one on every re-import.
-        (!input.email && cohort.length === 1 && sameType(cred)),
+          sameType(cred)),
     );
     const now = new Date().toISOString();
     const cred = {
@@ -380,6 +392,8 @@ class Store {
       label: input.label || existing?.label || "",
       type: input.type || existing?.type || "webg-gateway",
       group: input.group || existing?.group || credentialGroup({ type: input.type || existing?.type || "webg-gateway" }),
+      accountKey: input.accountKey || existing?.accountKey || "",
+      authuser: authUserOf(input.authuser ?? existing?.authuser ?? 0),
       androidId: input.androidId || existing?.androidId || randomHex(16),
       app: input.app || existing?.app || config.webgGatewayApp,
       clientSig: input.clientSig || existing?.clientSig || config.webgGatewayClientSig,

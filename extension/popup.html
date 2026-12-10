@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light" />
+  <title>WebGate 账号同步</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="hero">
+    <div class="brand">
+      <img class="logo" src="icons/icon48.png" alt="" width="36" height="36" />
+      <div>
+        <h1>WebGate</h1>
+        <p>Gemini 账号同步</p>
+      </div>
+    </div>
+    <span id="statusPill" class="pill idle">待配置</span>
+  </header>
+
+  <main>
+    <section class="card">
+      <div class="card-head">
+        <h2>网关</h2>
+        <span class="hint">只存在本机</span>
+      </div>
+      <label class="field">
+        <span>地址</span>
+        <input id="gatewayUrl" type="text" placeholder="http://127.0.0.1:8787" autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="field">
+        <span>管理密码</span>
+        <input id="adminPassword" type="password" placeholder="ADMIN_PASSWORD" autocomplete="current-password" />
+      </label>
+      <div class="row between">
+        <label class="switch">
+          <input id="autoSync" type="checkbox" />
+          <span>自动同步</span>
+        </label>
+        <label class="select">
+          间隔
+          <select id="syncMinutes">
+            <option value="5">5 分钟</option>
+            <option value="10">10 分钟</option>
+            <option value="30">30 分钟</option>
+            <option value="60">60 分钟</option>
+          </select>
+        </label>
+      </div>
+      <button id="saveBtn" class="btn primary">保存并测试连接</button>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>同步</h2>
+        <span id="lastSyncText" class="hint">还没有同步</span>
+      </div>
+      <p class="note">
+        打开哪个 Gemini 账号就推哪个账号。同一浏览器的 Google 账号共用 Cookie，
+        扩展会带上 <code>/u/N</code> 索引，网关按索引分别保存，切号不会覆盖旧号。
+      </p>
+      <div class="row">
+        <button id="syncCurrentBtn" class="btn primary">同步当前标签</button>
+        <button id="syncAllBtn" class="btn">同步所有 Gemini 标签</button>
+      </div>
+      <p id="notice" class="notice" role="status"></p>
+      <div id="results" class="results"></div>
+    </section>
+
+    <footer>
+      <a id="openAdmin" href="#" target="_blank" rel="noreferrer">打开网关面板</a>
+      <span>Cookie 等价账号网页权限，只推送到你自己的网关；扩展不会读取 Google 密码。</span>
+    </footer>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

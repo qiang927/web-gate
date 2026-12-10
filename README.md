@@ -73,9 +73,17 @@ OpenAI 兼容响应（流式 / 非流式）
    | `CF_KV_API_TOKEN` / `CF_ACCOUNT_ID` / `CF_KV_NAMESPACE_ID` | 可选，但免费层强烈建议 |
 
 5. 构建完成后打开 Render 给的地址 → `地址/admin/` → 登录。
-6. 「凭证」→ 粘贴 `gemini.google.com` 的 Cookie → 验证并导入。
+6. 「凭证」→ 粘贴 `gemini.google.com` 的 Cookie → 验证并导入（邮箱可留空，按页面登录邮箱识别；同账号更新、不同账号新增）。**多个账号共用一份 Cookie**，第二个号要填对 `/u/N` 索引，否则会覆盖成默认号；推荐用下面的浏览器扩展自动带上索引。
 7. 「API Keys」→ 填备注 + 可选自定义 Key（留空自动生成）→ 新建 → 点行内「复制」。
 8. 客户端 Base URL 填 `https://<你的地址>/v1`。
+
+### 浏览器扩展：多账号不再串号
+
+同一浏览器的 Google 账号共用一份 Cookie，`/u/0`、`/u/1` 只是同一份 Cookie 的不同槽位；只复制 Cookie 不复制索引，第二个账号会覆盖成第一个。扩展会同时读取 Cookie、页面上的 `/u/N` 和真实邮箱，网关核对后才导入：
+
+- 源码与安装：**[extension/README.md](extension/README.md)**
+- 打包好的 zip：`webg-gateway-extension-1.0.0.zip`（解压后 `chrome://extensions` → 开发者模式 → 加载已解压的扩展程序）
+- 也放在面板的「Gemini 网页版 Cookie」卡片里可直接下载。
 
 ---
 
@@ -197,6 +205,9 @@ https://<service-name>.onrender.com
 | `CF_KV_API_TOKEN` / `CF_ACCOUNT_ID` / `CF_KV_NAMESPACE_ID` | 否 | — | 三项齐全才启用 KV |
 | `CF_KV_BASE_URL` | 否 | `https://api.cloudflare.com` | 调试用 |
 | `WEB_PROXY` | 否 | — | 单代理（`http://host:port`），优先于 `/sorry` 兜底 |
+| `WEB_GEMINI_BL` | 否 | 页面里的 `cfb2h` | 固定 Gemini 网页构建号；页面给的 bl 被拒（StreamGenerate 405）时可手动指定 |
+| `WEB_GEMINI_F_SID` | 否 | 页面里的 `FdrFJe` | 固定 StreamGenerate 的 `f.sid`，排查用 |
+| `WEB_GEMINI_USAGE_SIGNATURE` | 否 | 内置常量 | 网页额度查询的 `query_signature`；Google 轮换签名导致 `usage_parse_failed` 时可不重新打包直接覆盖 |
 | `MIHOMO_PATH` | 否 | `/usr/local/bin/mihomo` | 代理池内核 |
 | `WAA_SIGNER_PATH` | 否 | 镜像内 `/usr/local/bin/waa-signer` | AI Studio 通道的 WAA 签名器 |
 | `WAA_DISABLED` | 否 | — | `1` 关闭 AI Studio 通道 |
@@ -227,7 +238,7 @@ https://<service-name>.onrender.com
 | POST | `/admin/api/login` / `logout` | 登录 / 退出 |
 | GET | `/admin/api/overview` | 概览（凭证、模型、代理、统计） |
 | GET/POST | `/admin/api/keys`，DELETE `/keys/:id` | API Key 管理 |
-| POST | `/admin/api/credentials/import-web-cookie` | 导入 Gemini Cookie |
+| POST | `/admin/api/credentials/import-web-cookie` | 导入 Gemini Cookie（body 带 `email`、`authuser`、`cookie`） |
 | POST | `/admin/api/web/probe` | 单 Cookie 探测 |
 | POST | `/admin/api/credentials/:id/test`，PATCH/DELETE `:id` | 测试 / 启停 / 删除 |
 | GET | `/admin/api/web/models`，POST `web/models/probe` | 动态模型探测 |

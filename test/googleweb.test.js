@@ -4,13 +4,18 @@ import {
   buildWebInner,
   catalogFromRpc,
   hydrateCatalog,
+  normalizeAuthUser,
   parseBatchexecute,
   parseCookieJar,
+  parsePageTokens,
+  parseWebAccountEmail,
   parseWebFrame,
   resolveCatalogModel,
   resolveThinkingLevel,
   serializeCatalog,
+  shouldFailoverWeb,
   splitWebModelId,
+  streamGenerateUrl,
   thinkingFromBody,
   webModelHeaders,
 } from "../src/googleweb.js";
@@ -255,4 +260,84 @@ test("parseWebFrame keeps served model even when a frame has no text", () => {
   const frame = parseWebFrame(line);
   assert.deepEqual(frame.texts, []);
   assert.equal(frame.servedModel, "4 Neon");
+});
+
+test("parsePageTokens reads at, bl, f.sid and every build label on the page", () => {
+  const html = [
+    'window.WIZ_global_data = {"SNlM0e":"at-123","cfb2h":"boq_gemini-web-uiserver_20261206.10_p0","FdrFJe":"-8765"}',
+    'const labels = ["boq_gemini-web-uiserver_20261206.10_p0","boq_assistant-bard-web-server_20260803.06_p0"]',
+  ].join("\n");
+  assert.deepEqual(parsePageTokens(html), {
+    at: "at-123",
+    bl: "boq_gemini-web-uiserver_20261206.10_p0",
+    fSid: "-8765",
+    labels: ["boq_gemini-web-uiserver_20261206.10_p0", "boq_assistant-bard-web-server_20260803.06_p0"],
+  });
+});
+
+test("parsePageTokens returns empty tokens for a page without them", () => {
+  assert.deepEqual(parsePageTokens("<html>nope</html>"), { at: "", bl: "", fSid: "", labels: [] });
+  assert.deepEqual(parsePageTokens(undefined), { at: "", bl: "", fSid: "", labels: [] });
+});
+
+test("streamGenerateUrl adds the f.sid session id the browser sends", () => {
+  const url = new URL(streamGenerateUrl({ bl: "boq_gemini-web-uiserver_20261206.10_p0", fSid: "-8765", reqid: 42 }));
+  assert.equal(url.pathname, "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate");
+  assert.equal(url.searchParams.get("bl"), "boq_gemini-web-uiserver_20261206.10_p0");
+  assert.equal(url.searchParams.get("f.sid"), "-8765");
+  assert.equal(url.searchParams.get("hl"), "en");
+  assert.equal(url.searchParams.get("_reqid"), "42");
+  assert.equal(url.searchParams.get("rt"), "c");
+});
+
+test("streamGenerateUrl omits f.sid when the page did not expose one", () => {
+  const url = new URL(streamGenerateUrl({ bl: "boq_assistant-bard-web-server_20260803.06_p0", reqid: 7 }));
+  assert.equal(url.searchParams.has("f.sid"), false);
+  assert.equal(url.searchParams.get("bl"), "boq_assistant-bard-web-server_20260803.06_p0");
+  assert.throws(() => streamGenerateUrl({}), /build label/);
+});
+
+test("streamGenerateUrl puts the account index in the path", () => {
+  const zero = new URL(streamGenerateUrl({ bl: "boq_gemini-web-uiserver_20261206.10_p0", authuser: 0 }));
+  assert.equal(zero.pathname.startsWith("/u/"), false);
+  const third = new URL(streamGenerateUrl({ bl: "boq_gemini-web-uiserver_20261206.10_p0", authuser: 3 }));
+  assert.equal(third.pathname.startsWith("/u/3/_/"), true);
+  assert.equal(third.searchParams.get("bl"), "boq_gemini-web-uiserver_20261206.10_p0");
+});
+
+test("normalizeAuthUser caps an index at 9 and treats garbage as the default", () => {
+  assert.equal(normalizeAuthUser(0), 0);
+  assert.equal(normalizeAuthUser("1"), 1);
+  assert.equal(normalizeAuthUser(9), 9);
+  assert.equal(normalizeAuthUser(10), 9);
+  assert.equal(normalizeAuthUser(-3), 0);
+  assert.equal(normalizeAuthUser("abc"), 0);
+  assert.equal(normalizeAuthUser(undefined), 0);
+});
+
+test("parseWebAccountEmail reads the signed-in address and decodes escapes", () => {
+  assert.equal(
+    parseWebAccountEmail('window.WIZ_global_data = {"oPEP7c":"Alice\\u0040Example.com"}'),
+    "alice@example.com",
+  );
+  assert.equal(
+    parseWebAccountEmail('<a aria-label="Google Account: Alice (alice@example.com)">'),
+    "alice@example.com",
+  );
+  assert.equal(parseWebAccountEmail("<html>not signed in</html>"), "");
+});
+
+test("shouldFailoverWeb moves an account mismatch to the next account", () => {
+  assert.equal(shouldFailoverWeb({ retryable: false, code: "account_mismatch", status: 409 }), true);
+});
+
+test("shouldFailoverWeb keeps request-level rejections on their account", () => {
+  const err = (patch) => ({ retryable: true, status: 502, code: "web_error", ...patch });
+  assert.equal(shouldFailoverWeb(err({ code: "bard_error", status: 502 })), false);
+  assert.equal(shouldFailoverWeb(err({ code: "bard_error", status: 429 })), true);
+  assert.equal(shouldFailoverWeb(err({ code: "upstream_failed", upstreamStatus: 400 })), false);
+  assert.equal(shouldFailoverWeb(err({ code: "upstream_failed", upstreamStatus: 500 })), true);
+  assert.equal(shouldFailoverWeb(err({ code: "stream_generate_405", upstreamStatus: 405 })), true);
+  assert.equal(shouldFailoverWeb(err({ retryable: false })), false);
+  assert.equal(shouldFailoverWeb(err({ code: "model_not_available", status: 404 })), false);
 });

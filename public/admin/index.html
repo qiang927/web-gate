@@ -280,14 +280,25 @@
             粘贴浏览器里 <code>gemini.google.com</code> 的 Cookie（<strong>不是</strong> <code>aistudio.google.com</code> 的），
             格式就是请求头里的整段：<code>k=v; k=v; …</code>。每个 Cookie 对应一个账号，导入后自动参与轮换；
             某条 Cookie 失效时只会影响它自己，其他账号继续可用。Cookie 等价账号网页权限，退出登录即失效。
+            邮箱可以留空：系统会读出页面上的登录邮箱，并按 <code>SAPISID</code> 等长期登录 Cookie 生成账号指纹；同账号更新、不同账号新增。
           </p>
-          <div class="field"><label>Google 邮箱（可选）</label><input id="webCookieEmail" type="email" placeholder="you@gmail.com" /></div>
+          <div class="field"><label>Google 邮箱（可选，留空按账号自动识别）</label><input id="webCookieEmail" type="email" placeholder="you@gmail.com" /></div>
+          <div class="field"><label>账号索引 /u/N（0 = 浏览器默认账号）</label><input id="webCookieAuthUser" type="number" min="0" max="9" step="1" value="0" /></div>
           <div class="field"><label>Cookie</label><textarea id="webCookieInput" placeholder="SID=…; __Secure-1PSID=…; HSID=…" spellcheck="false" style="min-height:110px"></textarea></div>
           <div class="field"><label>备注（可选）</label><input id="webCookieLabel" placeholder="网页版主号" /></div>
           <div class="row">
             <button class="primary" id="importWebCookieBtn">验证并导入</button>
             <span class="hint">导入前会先请求一次 gemini.google.com 验证</span>
           </div>
+          <p class="hint" style="margin-top:8px">
+            一个浏览器的多个 Google 账号<strong>共用同一份 Cookie</strong>，只换邮箱不会换号。要推第二个账号，
+            先在浏览器打开 <code>gemini.google.com/u/1/app</code>（或 <code>/u/2</code>）确认左上角是目标账号，
+            再把索引填成对应的 N；填错时网关会拿页面上的真实邮箱核对并拒绝导入。
+          </p>
+          <p class="hint" style="margin-top:8px">
+            <a href="/webgate-extension.zip" download>下载浏览器扩展（Chrome / Edge）</a>：
+            自动读取当前账号 Cookie 和 <code>/u/N</code>，切号后点一下就能新增/更新对应账号，不用手抠 Cookie。
+          </p>
         </div>
 
         <div class="card">
@@ -613,10 +624,17 @@
     const cooling = cred.cooldownUntil && cred.cooldownUntil > Date.now();
     const statusText = cooling ? "冷却中" : cred.status || "active";
     const statusClass = cooling ? "" : esc(cred.status || "active");
+    const accountName = cred.label || cred.email || (cred.accountTag ? `账号 ${cred.accountTag}` : cred.id);
+    const index = Number(cred.authuser || 0);
+    const detailParts = [];
+    if (cred.email) detailParts.push(cred.email);
+    if (cred.group !== "aistudio" && cred.group !== "pggo") detailParts.push(`/u/${index}`);
+    if (cred.label && cred.accountTag) detailParts.push(`账号 ${cred.accountTag}`);
+    const accountDetail = detailParts.join(" · ");
     return `<tr>
       <td data-label="账号">
-        <div><strong>${esc(cred.label || cred.email || cred.id)}</strong></div>
-        <div class="small muted">${esc(cred.email || "")}</div>
+        <div><strong>${esc(accountName)}</strong></div>
+        <div class="small muted">${esc(accountDetail)}</div>
       </td>
       <td data-label="类型"><span class="badge webg-gateway">${cred.group === "aistudio" || cred.group === "pggo" ? "pggo" : cred.hasWebCookie ? "cookie" : esc(cred.type)}</span></td>
       <td data-label="状态"><span class="badge ${statusClass}">${statusText}</span></td>
@@ -1151,12 +1169,15 @@
         method: "POST",
         body: JSON.stringify({
           email: $("webCookieEmail").value.trim(),
+          authuser: Number($("webCookieAuthUser").value || 0),
           cookie,
           label: $("webCookieLabel").value.trim(),
         }),
       });
       $("webCookieInput").value = "";
-      toast(`Cookie 有效（${result.probe.cookies} 项），web-* 模型已可用`);
+      const account = result.accountTag ? `账号 ${result.accountTag}，` : "";
+      const index = result.probe?.authuser || 0;
+      toast(`${account}/u/${index}${result.created ? " 已新增" : " 已更新"}，Cookie 有效（${result.probe.cookies} 项）`);
       await loadOverview();
     } catch (error) {
       toast(error.message, true);
