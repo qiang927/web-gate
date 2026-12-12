@@ -154,7 +154,7 @@ https://<service-name>.onrender.com
 面板还会自动检测每个账号的**档位与额度**（5 小时窗口 / 7 天窗口，见「凭证 → 额度」）：
 
 - 档位来自 Google 网页端的 `subscriptionTier`（TIER0=Plus、TIER1=Pro、TIER2=Ultra）；
-- 5h / 7d 剩余百分比来自网页端用量接口，聊天成功后每 10 分钟自动刷新；
+- 5h / 7d 剩余百分比来自网页端用量接口：先走不依赖图查询签名的 `jSf9Qc` RPC，失败再用带签名的 GraphQL 兜底；聊天成功后每 10 分钟自动刷新；
 - 某个账号额度耗尽会自动跳过，优先用还有额度的；全耗尽才回退。
 
 旧 ID（`web-gemini-3.7-flash` 等）已删除，用旧名会 404。
@@ -207,7 +207,8 @@ https://<service-name>.onrender.com
 | `WEB_PROXY` | 否 | — | 单代理（`http://host:port`），优先于 `/sorry` 兜底 |
 | `WEB_GEMINI_BL` | 否 | 页面里的 `cfb2h` | 固定 Gemini 网页构建号；页面给的 bl 被拒（StreamGenerate 405）时可手动指定 |
 | `WEB_GEMINI_F_SID` | 否 | 页面里的 `FdrFJe` | 固定 StreamGenerate 的 `f.sid`，排查用 |
-| `WEB_GEMINI_USAGE_SIGNATURE` | 否 | 内置常量 | 网页额度查询的 `query_signature`；Google 轮换签名导致 `usage_parse_failed` 时可不重新打包直接覆盖 |
+| `WEB_GEMINI_USAGE_RPC_ID` | 否 | `jSf9Qc` | 网页额度查询主通道（batchexecute RPC）的 rpcid；Google 换 id 时可不重新打包直接覆盖 |
+| `WEB_GEMINI_USAGE_SIGNATURE` | 否 | 内置常量 | 额度查询 GraphQL 兜底通道的 `query_signature`；主通道失效且签名轮换导致 `usage_parse_failed` 时覆盖 |
 | `MIHOMO_PATH` | 否 | `/usr/local/bin/mihomo` | 代理池内核 |
 | `WAA_SIGNER_PATH` | 否 | 镜像内 `/usr/local/bin/waa-signer` | AI Studio 通道的 WAA 签名器 |
 | `WAA_DISABLED` | 否 | — | `1` 关闭 AI Studio 通道 |

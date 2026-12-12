@@ -662,13 +662,37 @@ const USAGE_PATH = "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuer
 // Query signature of the public UsagePageSurface bundle (same query the
 // gemini.google.com/usage page runs). It rotates with Google's builds, so
 // WEB_GEMINI_USAGE_SIGNATURE can pin a fresh one without a rebuild.
-const DEFAULT_USAGE_SIGNATURE = "2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g=";
+const DEFAULT_USAGE_SIGNATURE = "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=";
 const USAGE_SIGNATURE =
   String(process.env.WEB_GEMINI_USAGE_SIGNATURE || "").trim() || DEFAULT_USAGE_SIGNATURE;
+// The current UsagePageQuery declares `includeUsageLimits`; older builds did
+// not, and an undeclared variable is rejected, so the legacy set stays as a
+// second attempt when the signature on hand predates that field.
 const USAGE_VARIABLES = JSON.stringify({
   g1Request: { entrypoints: ["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER"] },
   workspaceRequest: { recommendationsForSurfaceRequests: [] },
+  includeUsageLimits: true,
 });
+const USAGE_VARIABLES_LEGACY = JSON.stringify({
+  g1Request: { entrypoints: ["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER"] },
+  workspaceRequest: { recommendationsForSurfaceRequests: [] },
+});
+
+// The /usage page reads its numbers over this batchexecute RPC instead of the
+// persisted GraphQL query above. Nothing in this call rotates with a build:
+// `at` / `bl` / `f.sid` are the same trio StreamGenerate already uses. Only the
+// RPC id can move, which is what WEB_GEMINI_USAGE_RPC_ID pins.
+const USAGE_RPC_ID = String(process.env.WEB_GEMINI_USAGE_RPC_ID || "").trim() || "jSf9Qc";
+const USAGE_RPC_PATH = "/_/BardChatUi/data/batchexecute";
+
+/** Tier ids carried by the /usage RPC, mapped to the panel's vocabulary. */
+export const USAGE_RPC_TIERS = {
+  1: ["FREE", "Free"],
+  2: ["PRO", "Pro"],
+  3: ["ULTRA", "Ultra"],
+  4: ["PLUS", "Plus"],
+  6: ["ULTRA", "Ultra"],
+};
 
 export const TIER_LABELS = { TIER0: "Plus", TIER1: "Pro", TIER2: "Ultra" };
 
@@ -778,40 +802,200 @@ export function parseUsageBody(raw) {
   };
   const tierRaw = typeof info.subscriptionTier === "string" ? info.subscriptionTier : "";
   return {
-    tier: { raw: tierRaw, label: tierLabel(tierRaw) },
+    tier: tierRaw ? { raw: tierRaw, label: tierLabel(tierRaw) } : null,
     fiveHour: readWindow("GXU_FIVE_HOURLY", 300, /FIVE|HOUR|5H/i),
     weekly: readWindow("GXU_WEEKLY", 10080, /WEEK|7[_-]?D/i),
     fetchedAt: new Date().toISOString(),
   };
 }
 
-export async function fetchWebUsage(session) {
-  await session.ensureCookies();
-  const cookie = session.cookies.join("; ");
-  const url =
-    `${session.baseUrl}${USAGE_PATH}?query_signature=${encodeURIComponent(USAGE_SIGNATURE)}` +
-    `&variables=${encodeURIComponent(USAGE_VARIABLES)}`;
-  const res = await request(url, {
-    headers: { cookie, accept: "application/json", referer: `${session.baseUrl}/usage` },
-    timeoutMs: 30000,
+/**
+ * Reads the /usage RPC payload: `[tierId, usageItems, useOverageAiCredits]`.
+ * Each item is `[remainingCredits, usedFraction, metricType, reset]`, where
+ * metricType 1 is the 5-hour window, 2 the weekly one and 3 the AI-credit
+ * bucket (not a window), and reset is `[[epochSeconds, nanos]]`. Google reports
+ * a 0..1 fraction and may overshoot 1 when the account is over its limit, so
+ * the percentage is clamped instead of trusting either convention.
+ */
+export function parseUsageRpcPayload(payload) {
+  let value = payload;
+  for (let i = 0; i < 2 && typeof value === "string"; i += 1) {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(value)) return null;
+  const items = Array.isArray(value[1]) ? value[1] : [];
+  const resetSeconds = (item) => {
+    const reset = Array.isArray(item[3]) ? item[3][0] : null;
+    const seconds = Array.isArray(reset) ? Number(reset[0]) : Number(reset);
+    return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+  };
+  const readWindow = (metric, windowMinutes) => {
+    const item = items.find((row) => Array.isArray(row) && Number(row[2]) === metric);
+    if (!item) return null;
+    const used = Number(item[1]);
+    if (!Number.isFinite(used) || used < 0) return null;
+    const usedPercent = Math.max(0, Math.min(100, used * 100));
+    const seconds = resetSeconds(item);
+    return {
+      usedPercent: Math.round(usedPercent * 10) / 10,
+      remainingPercent: Math.round((100 - usedPercent) * 10) / 10,
+      windowMinutes,
+      resetsAt: seconds ? new Date(seconds * 1000).toISOString() : null,
+    };
+  };
+  const tierId = Number(value[0]);
+  const tier = USAGE_RPC_TIERS[tierId]
+    ? { raw: USAGE_RPC_TIERS[tierId][0], label: USAGE_RPC_TIERS[tierId][1] }
+    : null;
+  const fiveHour = readWindow(1, 300);
+  const weekly = readWindow(2, 10080);
+  if (!tier && !fiveHour && !weekly) return null;
+  return { tier, fiveHour, weekly, fetchedAt: new Date().toISOString() };
+}
+
+/** Request shape of the /usage batchexecute call, shared with its tests. */
+export function buildUsageRpcRequest({ at, bl, fSid = "", authuser = 0, cookie = "" } = {}) {
+  const base = webBaseUrl(authuser);
+  const prefix = authuser > 0 ? `/u/${authuser}` : "";
+  const params = new URLSearchParams({
+    rpcids: USAGE_RPC_ID,
+    hl: "en",
+    _reqid: String(Math.floor(Date.now() / 1000) % 1000000),
+    rt: "c",
+    "source-path": `${prefix}/usage`,
   });
+  if (bl) params.set("bl", bl);
+  if (fSid) params.set("f.sid", String(fSid));
+  const body = new URLSearchParams({
+    at,
+    "f.req": JSON.stringify([[[USAGE_RPC_ID, "[]", null, "generic"]]]),
+  }).toString();
+  return {
+    url: `${base}${USAGE_RPC_PATH}?${params}`,
+    body,
+    headers: {
+      "content-type": "application/x-www-form-urlencoded;charset=utf-8",
+      origin: "https://gemini.google.com",
+      referer: `${base}/usage`,
+      "x-same-domain": "1",
+      cookie,
+      "content-length": Buffer.byteLength(body),
+    },
+  };
+}
+
+async function fetchUsageRpc(session, { timeoutMs = 20000 } = {}) {
+  const { atToken: at, bl, fSid, cookie } = await session.bootstrap();
+  const req = buildUsageRpcRequest({ at, bl, fSid, authuser: session.authuser, cookie });
+  const res = await request(req.url, {
+    method: "POST",
+    headers: req.headers,
+    body: req.body,
+    timeoutMs,
+  });
+  if (res.status === 302) {
+    throw new WebError("usage rpc session expired (302)", { status: 401, code: "session_expired", retryable: true });
+  }
   if (res.status === 401 || res.status === 403) {
-    throw new WebError(`usage request rejected (${res.status})`, { status: 401, code: "session_expired", retryable: true });
+    throw new WebError(`usage rpc rejected (${res.status})`, { status: 401, code: "session_expired", retryable: true });
   }
   if (res.status === 429) {
-    throw new WebError("usage request rate limited (429)", { status: 429, code: "usage_rate_limited", retryable: true });
+    throw new WebError("usage rpc rate limited (429)", { status: 429, code: "usage_rate_limited", retryable: true });
   }
-  if (res.status !== 200 || res.body.trimStart().startsWith("<")) {
-    throw new WebError(`usage request failed (${res.status})`, { status: 502, code: "usage_failed", retryable: true });
+  const html = res.body.trimStart().startsWith("<");
+  if (res.status !== 200 || html) {
+    throw new WebError(`usage rpc failed (${res.status}${html ? ", html" : ""})`, {
+      status: 502,
+      code: "usage_failed",
+      retryable: true,
+      upstreamStatus: res.status,
+    });
   }
-  const usage = parseUsageBody(res.body);
+  const usage = parseUsageRpcPayload(parseBatchexecute(res.body, USAGE_RPC_ID));
   if (!usage) {
-    const shape = usageBodyShape(res.body);
-    logWarn(`usage: reply did not parse ${JSON.stringify(shape)}`);
-    const detail = shape.error ? `, upstream="${shape.error}"` : shape.html ? ", html" : "";
-    throw new WebError(`usage response changed (${shape.bytes}B, json=${shape.json}${detail})`, {
+    logWarn(`usage: rpc ${USAGE_RPC_ID} reply did not parse (${Buffer.byteLength(res.body)}B)`);
+    throw new WebError(`usage rpc response changed (${USAGE_RPC_ID}, ${Buffer.byteLength(res.body)}B)`, {
       status: 502,
       code: "usage_parse_failed",
+    });
+  }
+  usage.source = "rpc";
+  return usage;
+}
+
+async function fetchUsageGraphql(session, { timeoutMs = 30000 } = {}) {
+  await session.ensureCookies();
+  const cookie = session.cookies.join("; ");
+  let shape = null;
+  for (const variables of [USAGE_VARIABLES, USAGE_VARIABLES_LEGACY]) {
+    const url =
+      `${session.baseUrl}${USAGE_PATH}?query_signature=${encodeURIComponent(USAGE_SIGNATURE)}` +
+      `&variables=${encodeURIComponent(variables)}`;
+    const res = await request(url, {
+      headers: { cookie, accept: "application/json", referer: `${session.baseUrl}/usage` },
+      timeoutMs,
+    });
+    if (res.status === 401 || res.status === 403) {
+      throw new WebError(`usage request rejected (${res.status})`, { status: 401, code: "session_expired", retryable: true });
+    }
+    if (res.status === 429) {
+      throw new WebError("usage request rate limited (429)", { status: 429, code: "usage_rate_limited", retryable: true });
+    }
+    if (res.status !== 200 || res.body.trimStart().startsWith("<")) {
+      throw new WebError(`usage request failed (${res.status})`, { status: 502, code: "usage_failed", retryable: true });
+    }
+    const usage = parseUsageBody(res.body);
+    if (usage) {
+      usage.source = "graphql";
+      return usage;
+    }
+    shape = shape || usageBodyShape(res.body);
+    // Only a variable complaint is worth retrying with the legacy variable set;
+    // a rotated signature fails the same way twice.
+    if (!/variable|includeUsageLimits/i.test(shape.error || "")) break;
+  }
+  logWarn(`usage: reply did not parse ${JSON.stringify(shape)}`);
+  const detail = shape?.error ? `, upstream="${shape.error}"` : shape?.html ? ", html" : "";
+  throw new WebError(`usage response changed (${shape?.bytes}B, json=${shape?.json}${detail})`, {
+    status: 502,
+    code: "usage_parse_failed",
+  });
+}
+
+export async function fetchWebUsage(session) {
+  const failures = [];
+  let usage = null;
+  try {
+    usage = await fetchUsageRpc(session);
+  } catch (error) {
+    failures.push(error);
+    // The RPC path only warns on a bad payload; log the transport/status miss
+    // too, otherwise a failed primary channel is invisible in the log.
+    logWarn(`usage: rpc ${USAGE_RPC_ID} failed (${error.code || "error"}): ${error.message}`);
+    if (error.code === "session_expired") throw error;
+  }
+  // A tier-only reply is still useful, but the windows are the point: let the
+  // GraphQL surface fill them in when the RPC came back without any.
+  if (!usage || (!usage.fiveHour && !usage.weekly)) {
+    try {
+      const graphql = await fetchUsageGraphql(session);
+      usage = usage
+        ? { ...graphql, tier: usage.tier || graphql.tier, source: "rpc+graphql" }
+        : graphql;
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (!usage) {
+    const detail = failures.map((error) => `${error.code || "error"}: ${error.message}`).join(" | ");
+    throw new WebError(`usage query failed (${detail})`.slice(0, 400), {
+      status: failures.some((error) => error.status === 429) ? 429 : 502,
+      code: failures.at(-1)?.code || "usage_failed",
+      retryable: true,
     });
   }
   // Account fingerprint from the identity cookies: helps spot two credentials that share one session.
